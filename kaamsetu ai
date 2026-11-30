@@ -1,0 +1,199 @@
+# KAAMSETU AI online API regression tests: auth, workers CRUD/ownership, jobs, public QR page, Hindi transcribe
+import os
+import uuid
+
+import pytest
+import requests
+from dotenv import load_dotenv
+from pymongo import MongoClient
+
+load_dotenv("/app/frontend/.env")
+load_dotenv("/app/backend/.env")
+BASE_URL = os.environ.get("EXPO_PUBLIC_BACKEND_URL", os.environ.get("EXPO_BACKEND_URL")).rstrip("/")
+API = f"{BASE_URL}/api"
+ADMIN = {"email": "admin@kaamsetu.app", "password": "KaamSetu@Admin2026"}
+HERE = os.path.dirname(__file__)
+
+created_workers, created_users = [], []
+
+
+def _ip():
+    return f"10.{uuid.uuid4().int % 250}.{uuid.uuid4().int % 250}.{uuid.uuid4().int % 250}"
+
+
+def register(name="TEST_User"):
+    email = f"test_{uuid.uuid4().hex[:8]}@example.com"
+    r = requests.post(f"{API}/auth/register", json={"name": name, "email": email, "password": "TestPass123"})
+    assert r.status_code == 201, r.text
+    d = r.json()
+    created_users.append(d["user"]["user_id"])
+    return email, d["session_token"], d["user"]
+
+
+def H(tok):
+    return {"Authorization": f"Bearer {tok}"}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def cleanup():
+    yield
+    db = MongoClient(os.environ["MONGO_URL"])[os.environ["DB_NAME"]]
+    if created_workers:
+        db.workers.delete_many({"id": {"$in": created_workers}})
+    if created_users:
+        db.users.delete_many({"user_id": {"$in": created_users}})
+
+
+@pytest.fixture(scope="session")
+def admin_token():
+    r = requests.post(f"{API}/auth/login", json=ADMIN, headers={"X-Forwarded-For": _ip()})
+    if r.status_code != 200:
+        pytest.skip(f"admin login failed {r.status_code}")
+    return r.json()["session_token"]
+
+
+@pytest.fixture(scope="session")
+def user_a():
+    return register("TEST_A")
+
+
+@pytest.fixture(scope="session")
+def worker_a(user_a):
+    r = requests.post(f"{API}/workers", headers=H(user_a[1]), json={"name": "TEST_Worker A", "trade": "Plumber", "city": "Jaipur", "skills": [" Leak ", ""]})
+    assert r.status_code == 201, r.text
+    created_workers.append(r.json()["id"])
+    return r.json()
+
+
+# --- Auth
+class TestAuth:
+    def test_register_and_me(self, user_a):
+        email, tok, u = user_a
+        assert u["email"] == email and u["role"] == "worker" and u["auth_provider"] == "password"
+        r = requests.get(f"{API}/auth/me", headers=H(tok))
+        assert r.status_code == 200 and r.json()["email"] == email
+
+    def test_register_validation(self):
+        r = requests.post(f"{API}/auth/register", json={"name": "TEST_x", "email": "bad", "password": "short"})
+        assert r.status_code == 422
+
+    def test_duplicate_email_409(self, user_a):
+        r = requests.post(f"{API}/auth/register", json={"name": "TEST_dup", "email": user_a[0].upper(), "password": "TestPass123"})
+        assert r.status_code == 409
+
+    def test_admin_login(self, admin_token):
+        r = requests.get(f"{API}/auth/me", headers=H(admin_token))
+        assert r.json()["role"] == "admin"
+
+    def test_me_no_token_401(self):
+        assert requests.get(f"{API}/auth/me").status_code == 401
+        assert requests.get(f"{API}/auth/me", headers=H("garbage")).status_code == 401
+
+    def test_wrong_password_then_429(self):
+        email, _, _ = register("TEST_lock")
+        ip = _ip()
+        codes = [requests.post(f"{API}/auth/login", json={"email": email, "password": "WrongPass1"}, headers={"X-Forwarded-For": ip}).status_code for _ in range(6)]
+        assert codes[:5] == [401] * 5 and codes[5] == 429, codes
+        # correct password also blocked while locked (account key)
+        r = requests.post(f"{API}/auth/login", json={"email": email, "password": "TestPass123"}, headers={"X-Forwarded-For": _ip()})
+        assert r.status_code == 429
+
+    def test_logout(self, user_a):
+        _, tok, _ = register("TEST_logout")
+        r = requests.post(f"{API}/auth/logout", headers=H(tok))
+        assert r.status_code == 200 and r.json()["ok"] is True
+
+    def test_jwt_still_valid_after_logout(self):
+        """Documents that email/password JWTs are NOT revoked on logout (security gap)."""
+        _, tok, _ = register("TEST_logout2")
+        requests.post(f"{API}/auth/logout", headers=H(tok))
+        r = requests.get(f"{API}/auth/me", headers=H(tok))
+        assert r.status_code == 401, "JWT still accepted after logout"
+
+
+# --- Workers
+class TestWorkers:
+    def test_public_search_seed(self):
+        r = requests.get(f"{API}/workers")
+        ids = [w["id"] for w in r.json()]
+        assert r.status_code == 200 and "KS-JOD-000101" in ids and "KS-JOD-000102" in ids
+        assert all("owner_user_id" not in w and "_id" not in w for w in r.json())
+
+    def test_search_filter(self):
+        r = requests.get(f"{API}/workers", params={"q": "salim"})
+        assert [w["id"] for w in r.json()] == ["KS-JOD-000102"]
+        r = requests.get(f"{API}/workers", params={"q": "wiring"})
+        assert "KS-JOD-000101" in [w["id"] for w in r.json()]
+
+    def test_get_worker_and_404(self):
+        r = requests.get(f"{API}/workers/KS-JOD-000101")
+        assert r.status_code == 200 and r.json()["name"] == "Ramesh Kumar"
+        assert requests.get(f"{API}/workers/KS-NOPE-1").status_code == 404
+
+    def test_create_requires_auth(self):
+        assert requests.post(f"{API}/workers", json={"name": "TEST_x"}).status_code == 401
+
+    def test_create_and_me_workers(self, user_a, worker_a):
+        assert worker_a["id"].startswith("KS-JAI-") and int(worker_a["id"].split("-")[-1]) >= 103
+        assert worker_a["skills"] == ["Leak"]
+        r = requests.get(f"{API}/me/workers", headers=H(user_a[1]))
+        assert [w["id"] for w in r.json()] == [worker_a["id"]]
+        assert requests.get(f"{API}/workers/{worker_a['id']}").json()["name"] == "TEST_Worker A"
+
+    def test_update_owner_then_get(self, user_a, worker_a):
+        body = {"name": "TEST_Worker A2", "trade": "Plumber", "city": "Jaipur", "experience": "3 years", "skills": ["Leak"], "about": "hi"}
+        r = requests.put(f"{API}/workers/{worker_a['id']}", headers=H(user_a[1]), json=body)
+        assert r.status_code == 200
+        g = requests.get(f"{API}/workers/{worker_a['id']}").json()
+        assert g["name"] == "TEST_Worker A2" and g["experience"] == "3 years"
+
+    def test_update_other_user_403(self, worker_a):
+        _, tok_b, _ = register("TEST_B")
+        assert requests.put(f"{API}/workers/{worker_a['id']}", headers=H(tok_b), json={"name": "hack"}).status_code == 403
+        assert requests.put(f"{API}/workers/KS-JOD-000101", headers=H(tok_b), json={"name": "hack"}).status_code == 403
+        assert requests.post(f"{API}/workers/{worker_a['id']}/jobs", headers=H(tok_b), json={"title": "x", "date": "2026-01-01"}).status_code == 403
+        assert requests.get(f"{API}/workers/{worker_a['id']}").json()["name"] != "hack"
+
+    def test_update_admin_allowed(self, admin_token, worker_a):
+        r = requests.put(f"{API}/workers/{worker_a['id']}", headers=H(admin_token), json={"name": "TEST_Worker Admin", "trade": "Plumber", "city": "Jaipur"})
+        assert r.status_code == 200 and r.json()["name"] == "TEST_Worker Admin"
+
+    def test_jobs_add_confirm(self, user_a, worker_a):
+        tok = user_a[1]
+        assert requests.post(f"{API}/workers/{worker_a['id']}/jobs", headers=H(tok), json={"title": "TEST job", "date": "01-01-2026"}).status_code == 422
+        r = requests.post(f"{API}/workers/{worker_a['id']}/jobs", headers=H(tok), json={"title": "TEST job", "date": "2026-11-01"})
+        assert r.status_code == 200
+        job = r.json()["jobs"][-1]
+        assert job["status"] == "Pending confirmation"
+        r = requests.post(f"{API}/workers/{worker_a['id']}/jobs/{job['id']}/confirm", headers=H(tok))
+        assert r.status_code == 200 and r.json()["jobs"][-1]["status"] == "Customer-confirmed (demo)"
+        assert requests.post(f"{API}/workers/{worker_a['id']}/jobs/{job['id']}/confirm", headers=H(tok)).status_code == 404
+
+
+# --- Public QR page
+class TestPublicPage:
+    def test_public_html(self):
+        r = requests.get(f"{API}/public/worker/KS-JOD-000101")
+        assert r.status_code == 200 and "text/html" in r.headers["content-type"] and "Ramesh Kumar" in r.text
+
+    def test_public_404(self):
+        assert requests.get(f"{API}/public/worker/KS-NOPE-000").status_code == 404
+
+
+# --- Hindi voice transcription
+class TestTranscribe:
+    def test_requires_auth(self):
+        r = requests.post(f"{API}/transcribe", files={"audio": ("a.m4a", b"x" * 10, "audio/m4a")})
+        assert r.status_code == 401
+
+    def test_too_short(self, user_a):
+        r = requests.post(f"{API}/transcribe", headers=H(user_a[1]), files={"audio": ("a.m4a", b"x" * 100, "audio/m4a")})
+        assert r.status_code == 200 and r.json() == {"text": "", "reason": "too_short"}
+
+    def test_real_hindi_clip(self, user_a):
+        with open(os.path.join(HERE, "hindi_sample.mp3"), "rb") as f:
+            r = requests.post(f"{API}/transcribe", headers=H(user_a[1]), files={"audio": ("recording.mp3", f, "audio/mpeg")}, timeout=90)
+        assert r.status_code == 200, r.text
+        text = r.json()["text"]
+        print("TRANSCRIPT:", text)
+        assert len(text) > 5 and any("\u0900" <= ch <= "\u097f" for ch in text)
